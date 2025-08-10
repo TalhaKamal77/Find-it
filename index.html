@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Find-It Tracker</title>
+<link rel="manifest" href="manifest.json">
+<style>
+  body { font-family: Arial, sans-serif; margin: 20px; max-width: 640px; }
+  h1 { font-size: 1.6em; }
+  input, button, textarea { padding: 10px; margin: 5px 0; width: 100%; box-sizing: border-box; }
+  .item { border: 1px solid #ddd; padding: 10px; margin-top: 8px; border-radius: 6px; }
+  #status { white-space: pre-wrap; color: #333; margin-top: 10px; }
+</style>
+</head>
+<body>
+<h1>🔍 Find-It Tracker</h1>
+
+<input type="text" id="itemName" placeholder="Item name (e.g. Keys)">
+<textarea id="itemNotes" placeholder="Notes (optional)"></textarea>
+<button id="saveItem">Save Item (Last Seen)</button>
+
+<button id="connectBtn">🔗 Connect Tracker Device</button>
+<button id="beepBtn" disabled>📢 Send Beep (if supported)</button>
+
+<div id="status">Status: Not connected</div>
+
+<h2>Saved Items</h2>
+<input id="searchItem" placeholder="Search items..." oninput="displayItems()">
+<div id="itemsList"></div>
+
+<script>
+// ====== Local Storage Item Tracker ======
+const itemNameInput = document.getElementById('itemName');
+const itemNotesInput = document.getElementById('itemNotes');
+const saveItemBtn = document.getElementById('saveItem');
+const itemsList = document.getElementById('itemsList');
+const searchItem = document.getElementById('searchItem');
+const statusDiv = document.getElementById('status');
+let connectedDevice = null;
+let gattServer = null;
+let writeCharacteristic = null; // optional for beep/write
+
+function loadItems() {
+    itemsList.innerHTML = '';
+    const items = JSON.parse(localStorage.getItem('findIt_items') || '[]').reverse();
+    const q = searchItem.value.toLowerCase();
+    items.filter(i => i.name.toLowerCase().includes(q)).forEach(item => {
+        const div = document.createElement('div');
+        div.className = 'item';
+        div.innerHTML = `<strong>${escapeHtml(item.name)}</strong><br>${escapeHtml(item.notes || '')}<br><small>${item.date}</small>`;
+        itemsList.appendChild(div);
+    });
+}
+
+function escapeHtml(text) {
+  if (!text) return '';
+  return text.replace(/[&<>"']/g, function(m){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]); });
+}
+
+saveItemBtn.addEventListener('click', () => {
+    const name = itemNameInput.value.trim();
+    if (!name) return alert('Enter an item name');
+    const notes = itemNotesInput.value.trim();
+    let items = JSON.parse(localStorage.getItem('findIt_items') || '[]');
+    items.push({ name, notes, date: new Date().toLocaleString() });
+    localStorage.setItem('findIt_items', JSON.stringify(items));
+    itemNameInput.value = '';
+    itemNotesInput.value = '';
+    loadItems();
+});
+
+displayItems = loadItems;
+loadItems();
+
+// ====== Bluetooth Connection & Basic Commands ======
+const connectBtn = document.getElementById('connectBtn');
+const beepBtn = document.getElementById('beepBtn');
+
+connectBtn.addEventListener('click', async () => {
+    try {
+        status('Requesting Bluetooth device...');
+        const device = await navigator.bluetooth.requestDevice({
+            // acceptAllDevices: true,
+            filters: [{ services: ['battery_service'] }],
+            optionalServices: ['battery_service', 'device_information'] // add custom UUIDs here
+        });
+        connectedDevice = device;
+        connectedDevice.addEventListener('gattserverdisconnected', onDisconnected);
+        status(`Selected device: ${device.name || 'Unknown'} (id: ${device.id})`);
+
+        status('Connecting to GATT server...');
+        gattServer = await device.gatt.connect();
+        status('Connected to GATT server.');
+
+        // Try to read battery if available
+        try {
+            const svc = await gattServer.getPrimaryService('battery_service');
+            const ch = await svc.getCharacteristic('battery_level');
+            const val = await ch.readValue();
+            const battery = val.getUint8(0);
+            status(`Battery level: ${battery}%`);
+        } catch (e) {
+            status('Battery service not available: ' + e);
+        }
+
+        // Enable beep button (if you know write characteristic, set writeCharacteristic accordingly)
+        beepBtn.disabled = false;
+
+        // Optionally get a writable characteristic for your custom tracker (replace UUID)
+        /* Example:
+        const customSvc = await gattServer.getPrimaryService('0000ffe0-0000-1000-8000-00805f9b34fb');
+        writeCharacteristic = await customSvc.getCharacteristic('0000ffe1-0000-1000-8000-00805f9b34fb');
+        */
+
+    } catch (err) {
+        status('Error: ' + err);
+    }
+});
+
+beepBtn.addEventListener('click', async () => {
+    if (!gattServer) return alert('Not connected');
+    try {
+        // If writeCharacteristic is set (custom tracker), write a value understood by device
+        if (writeCharacteristic) {
+            // Example: send a 1 to trigger beep
+            await writeCharacteristic.writeValue(new Uint8Array([1]));
+            status('Sent beep command to device.');
+        } else {
+            status('No writable characteristic configured for beep. Implement UUIDs for your tracker.');
+            alert('Beep requires a writable characteristic. See README.');
+        }
+    } catch (e) {
+        status('Beep failed: ' + e);
+    }
+});
+
+function onDisconnected() {
+    status('Device disconnected');
+    beepBtn.disabled = true;
+    connectedDevice = null;
+    gattServer = null;
+    writeCharacteristic = null;
+}
+
+function status(text) {
+    console.log(text);
+    statusDiv.textContent = text;
+}
+
+// ====== Auto-reconnect helper (basic) ======
+async function tryReconnectLast() {
+    const lastId = localStorage.getItem('findIt_lastDeviceId');
+    if (!lastId) return;
+    try {
+        status('Trying to reconnect to last device...');
+        const device = await navigator.bluetooth.requestDevice({ filters: [{ services: ['battery_service'] }], optionalServices: ['battery_service'] });
+        // Note: true automated reconnection is limited in Web Bluetooth; user action may be required.
+    } catch (e) {
+        console.log('Reconnect failed', e);
+    }
+}
+</script>
+
+<script>
+// Register service worker for PWA
+if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('service-worker.js').then(() => console.log('SW registered'));
+}
+</script>
+</body>
+</html>
